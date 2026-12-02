@@ -64,6 +64,48 @@ class ZohoBooksService
     }
 
     /**
+     * Artículo del catálogo de Zoho (para el costo: purchase_rate). Cache 1h.
+     */
+    public function getItem(string $organizationId, string $itemId): array
+    {
+        return Cache::remember("zoho:item:{$organizationId}:{$itemId}", now()->addHour(), function () use ($organizationId, $itemId) {
+            $response = $this->safeRequest(
+                fn () => $this->client()->get($this->endpoint("/items/{$itemId}"), [
+                    'organization_id' => $organizationId,
+                ]),
+                "No se pudo obtener el artículo {$itemId} de Zoho.",
+            );
+
+            $item = $response->json('item');
+
+            return is_array($item) ? $item : [];
+        });
+    }
+
+    /**
+     * Página de artículos activos de Zoho.
+     *
+     * @return array{items: array<int, array<string, mixed>>, has_more: bool}
+     */
+    public function listItems(string $organizationId, int $page = 1, int $perPage = 200): array
+    {
+        $response = $this->safeRequest(
+            fn () => $this->client()->get($this->endpoint('/items'), [
+                'organization_id' => $organizationId,
+                'filter_by' => 'Status.Active',
+                'page' => $page,
+                'per_page' => $perPage,
+            ]),
+            'No se pudo listar los artículos de Zoho.',
+        );
+
+        return [
+            'items' => (array) ($response->json('items') ?? []),
+            'has_more' => (bool) ($response->json('page_context.has_more_page') ?? false),
+        ];
+    }
+
+    /**
      * Devuelve la definición de un custom field por su api_name.
      * Cachea por organización durante 24h.
      */

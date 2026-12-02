@@ -15,6 +15,7 @@ use Illuminate\Database\Eloquent\Model;
  * @property string|null $organization_id
  * @property string|null $external_id
  * @property string|null $siigo_invoice_id
+ * @property string|null $siigo_adjustment_id
  * @property array|null $request_payload
  * @property array|null $response_payload
  * @property string|null $message
@@ -31,6 +32,7 @@ class IntegrationLog extends Model
         'organization_id',
         'external_id',
         'siigo_invoice_id',
+        'siigo_adjustment_id',
         'request_payload',
         'response_payload',
         'message',

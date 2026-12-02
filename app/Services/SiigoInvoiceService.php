@@ -11,7 +11,7 @@ use Throwable;
 
 class SiigoInvoiceService
 {
-    public const HUB_BUILD = '20260731-gift-zero-price';
+    public const HUB_BUILD = '20261202-per-product-inventory';
 
     public function __construct(private readonly SiigoHttpClient $http)
     {
@@ -34,20 +34,61 @@ class SiigoInvoiceService
      * @param  array<int, array<string, mixed>>  $lineItems
      * @return array<int, array<string, mixed>>
      */
-    public function buildItemsFromZohoInvoice(array $invoice): array
+    public function buildItemsFromZohoInvoice(array $invoice, array $resolvedProducts = []): array
     {
         $lineItems = (array) ($invoice['line_items'] ?? []);
         $entityDiscount = $this->resolveEntityLevelDiscount($invoice, $lineItems);
 
-        return $this->buildItemsFromZohoLineItems($lineItems, $entityDiscount);
+        return $this->buildItemsFromZohoLineItems($lineItems, $entityDiscount, $resolvedProducts);
+    }
+
+    /**
+     * Valor final unitario CON IVA de cada línea (después de descuentos de línea
+     * y del descuento global), indexado igual que line_items.
+     *
+     * @return array<int, float>
+     */
+    public function unitGrossPrices(array $invoice): array
+    {
+        $lineItems = (array) ($invoice['line_items'] ?? []);
+        $entityDiscounts = $this->allocateEntityDiscount(
+            $lineItems,
+            $this->resolveEntityLevelDiscount($invoice, $lineItems),
+        );
+
+        $prices = [];
+        foreach ($lineItems as $index => $line) {
+            $quantity = (float) ($line['quantity'] ?? 0);
+            $prices[$index] = $quantity > 0
+                ? round(max(0.0, $this->lineFinalGross($line) - ($entityDiscounts[$index] ?? 0)) / $quantity, 6)
+                : 0.0;
+        }
+
+        return $prices;
+    }
+
+    public function ivaDivisor(): float
+    {
+        return 1 + $this->resolveIvaRate();
+    }
+
+    private function lineFinalGross(array $line): float
+    {
+        return isset($line['item_total']) && is_numeric($line['item_total'])
+            ? (float) $line['item_total']
+            : ((float) ($line['rate'] ?? 0) * (float) ($line['quantity'] ?? 0)) - (float) ($line['discount_amount'] ?? 0);
     }
 
     /**
      * @param  array<int, array<string, mixed>>  $lineItems
      * @return array<int, array<string, mixed>>
      */
-    public function buildItemsFromZohoLineItems(array $lineItems, float $entityDiscountGross = 0.0): array
+    /**
+     * @param  array<int, array{code:string, stock_control:bool}>  $resolvedProducts  modo per_product: producto Siigo por línea
+     */
+    public function buildItemsFromZohoLineItems(array $lineItems, float $entityDiscountGross = 0.0, array $resolvedProducts = []): array
     {
+        $warehouseId = (int) config('siigo.products.warehouse_id');
         $productMap = (array) config('siigo_product_map', []);
         $taxIdIva19 = trim((string) config('siigo.tax_id_iva_19', ''));
         $defaultCode = trim((string) config('siigo.default_product_code', ''));
@@ -66,12 +107,21 @@ class SiigoInvoiceService
         $entityDiscounts = $this->allocateEntityDiscount($lineItems, $entityDiscountGross);
 
         foreach ($lineItems as $index => $line) {
-            $sku = (string) ($line['sku'] ?? $line['item_id'] ?? '');
-            $code = $defaultCode !== '' ? $defaultCode : ($productMap[$sku] ?? $sku);
+            $resolved = $resolvedProducts[$index] ?? null;
+            if ($resolved !== null) {
+                // Un producto Siigo por artículo de Zoho.
+                $code = $resolved['code'];
+                $description = (string) ($line['name'] ?? $line['description'] ?? $code);
+            } else {
+                $sku = (string) ($line['sku'] ?? $line['item_id'] ?? '');
+                $code = $defaultCode !== '' ? $defaultCode : ($productMap[$sku] ?? $sku);
 
-            $description = $defaultDescription !== ''
-                ? $defaultDescription
-                : (string) ($line['name'] ?? $line['description'] ?? $defaultCode);
+                $description = $defaultDescription !== ''
+                    ? $defaultDescription
+                    : (string) ($line['name'] ?? $line['description'] ?? $defaultCode);
+            }
+            // Bodega de la que sale el inventario (solo productos con control de inventario).
+            $warehouse = ($resolved['stock_control'] ?? false) && $warehouseId > 0 ? $warehouseId : null;
 
             $quantity = (float) ($line['quantity'] ?? 0);
             if ($quantity <= 0) {
@@ -83,9 +133,7 @@ class SiigoInvoiceService
 
             // item_total ya representa tarifa × cantidad menos descuento de línea.
             // Si Zoho no lo trae, se calcula con rate y discount_amount.
-            $lineFinalGross = isset($line['item_total']) && is_numeric($line['item_total'])
-                ? (float) $line['item_total']
-                : ($rate * $quantity) - $lineDiscount;
+            $lineFinalGross = $this->lineFinalGross($line);
 
             // Un descuento global se distribuye entre las líneas y también se incorpora
             // al precio final, nunca se envía en items.discount.
@@ -94,7 +142,7 @@ class SiigoInvoiceService
 
             // Obsequio / valor 0: Siigo exige price=0, tax_base (>0) y taxpayer.
             if ($unitGross <= 0) {
-                $items[] = $this->buildGiftItem(
+                $gift = $this->buildGiftItem(
                     $code,
                     $description !== '' ? $description : $code,
                     $quantity,
@@ -103,12 +151,16 @@ class SiigoInvoiceService
                     $taxId,
                     $divisor,
                 );
+                if ($warehouse !== null) {
+                    $gift['warehouse'] = $warehouse;
+                }
+                $items[] = $gift;
                 continue;
             }
 
             $unitNet = round($unitGross / $divisor, 6);
 
-            $items[] = [
+            $item = [
                 'code' => $code,
                 'description' => $description !== '' ? $description : $code,
                 'quantity' => $quantity,
@@ -119,6 +171,10 @@ class SiigoInvoiceService
                     ['id' => $taxId],
                 ],
             ];
+            if ($warehouse !== null) {
+                $item['warehouse'] = $warehouse;
+            }
+            $items[] = $item;
         }
 
         return $items;
@@ -455,7 +511,7 @@ class SiigoInvoiceService
         try {
             $response = $this->http->post('v1/invoices', $body, $headers);
         } catch (Throwable $e) {
-            $context = ['payload' => $body, 'idempotency_key' => $idempotencyKey, '_hub_build' => self::HUB_BUILD];
+            $context = ['operation' => 'invoice', 'payload' => $body, 'idempotency_key' => $idempotencyKey, '_hub_build' => self::HUB_BUILD];
 
             if ($this->isConnectionFailure($e)) {
                 // Timeout / conexión cortada: Siigo pudo haber creado la factura.
@@ -483,7 +539,7 @@ class SiigoInvoiceService
                 'Siigo respondió HTTP '.$response->status().' creando la factura; el resultado es incierto. ['.self::HUB_BUILD.']',
                 'siigo',
                 $response->status(),
-                ['payload' => $body, 'idempotency_key' => $idempotencyKey, 'raw' => mb_substr((string) $response->body(), 0, 500), '_hub_build' => self::HUB_BUILD],
+                ['operation' => 'invoice', 'payload' => $body, 'idempotency_key' => $idempotencyKey, 'raw' => mb_substr((string) $response->body(), 0, 500), '_hub_build' => self::HUB_BUILD],
             );
         }
 

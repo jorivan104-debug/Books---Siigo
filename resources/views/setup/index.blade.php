@@ -133,6 +133,15 @@
 
             <h3 style="font-size:0.9375rem;margin:1.25rem 0 0.5rem;">SIIGO_TAX_ID_IVA_19 — Impuestos</h3>
             @include('setup.partials.catalog-table', ['items' => $catalogs['taxes'] ?? [], 'envKey' => 'SIIGO_TAX_ID_IVA_19'])
+
+            <h3 style="font-size:0.9375rem;margin:1.25rem 0 0.5rem;">SIIGO_ACCOUNT_GROUP_ID — Clasificaciones de inventario</h3>
+            @include('setup.partials.catalog-table', ['items' => $catalogs['account_groups'] ?? [], 'envKey' => 'SIIGO_ACCOUNT_GROUP_ID'])
+
+            <h3 style="font-size:0.9375rem;margin:1.25rem 0 0.5rem;">SIIGO_WAREHOUSE_ID — Bodegas</h3>
+            @include('setup.partials.catalog-table', ['items' => $catalogs['warehouses'] ?? [], 'envKey' => 'SIIGO_WAREHOUSE_ID'])
+
+            <h3 style="font-size:0.9375rem;margin:1.25rem 0 0.5rem;">SIIGO_ADJUSTMENT_DOCUMENT_ID — Comprobantes contables (CC)</h3>
+            @include('setup.partials.catalog-table', ['items' => $catalogs['journal_types'] ?? [], 'envKey' => 'SIIGO_ADJUSTMENT_DOCUMENT_ID'])
         @endif
     </div>
 

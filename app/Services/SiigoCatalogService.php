@@ -32,6 +32,18 @@ class SiigoCatalogService
                 fn () => $this->http->get('v1/payment-types', ['document_type' => 'FV']),
                 fn ($row) => isset($row['id'], $row['name']) ? ['id' => $row['id'], 'label' => (string) $row['name']] : null,
             ),
+            'account_groups' => $this->fetchList(
+                fn () => $this->http->get('v1/account-groups'),
+                fn ($row) => isset($row['id'], $row['name']) ? ['id' => $row['id'], 'label' => (string) $row['name']] : null,
+            ),
+            'warehouses' => $this->fetchList(
+                fn () => $this->http->get('v1/warehouses'),
+                fn ($row) => isset($row['id'], $row['name']) ? ['id' => $row['id'], 'label' => (string) $row['name']] : null,
+            ),
+            'journal_types' => $this->fetchList(
+                fn () => $this->http->get('v1/document-types', ['type' => 'CC']),
+                fn ($row) => isset($row['id'], $row['name']) ? ['id' => $row['id'], 'label' => (string) $row['name']] : null,
+            ),
             'taxes' => $this->fetchList(
                 fn () => $this->http->get('v1/taxes'),
                 fn ($row) => isset($row['id'], $row['name']) ? [

@@ -22,6 +22,8 @@ class ZohoToSiigoInvoiceSyncService
         private readonly SiigoCustomerService $siigoCustomers,
         private readonly SiigoInvoiceService $siigoInvoices,
         private readonly IntegrationLogService $logs,
+        private readonly SiigoProductService $products,
+        private readonly SiigoInventoryAdjustmentService $adjustments,
     ) {
     }
 
@@ -91,7 +93,7 @@ class ZohoToSiigoInvoiceSyncService
 
             return $payload;
         } catch (SiigoInvoiceOutcomeUnknownException $e) {
-            $message = 'Siigo no respondió al crear la factura. Vuelve a pulsar el botón en unos minutos: '
+            $message = 'Siigo no respondió al crear '.(($e->responseBody['operation'] ?? 'invoice') === 'adjustment' ? 'el ajuste de inventario' : 'la factura').'. Vuelve a pulsar el botón en unos minutos: '
                 .'el hub reenviará la misma solicitud y Siigo no la duplicará.';
             $payload = [
                 'success' => false,
@@ -178,7 +180,12 @@ class ZohoToSiigoInvoiceSyncService
             IntegrationType::ZohoSiigo, $organizationId, $invoiceId, $log?->id,
         );
         if ($unknown !== null) {
-            $siigoResponse = $this->replayUnknownAttempt($unknown, $organizationId, $invoiceId);
+            $operation = $unknown->error_details['body']['operation'] ?? 'invoice';
+            if ($operation === 'adjustment') {
+                $this->replayUnknownAdjustment($log, $unknown);
+            } else {
+                $siigoResponse = $this->replayUnknownAttempt($unknown, $organizationId, $invoiceId);
+            }
         }
 
         if ($siigoResponse === null) {
@@ -221,6 +228,77 @@ class ZohoToSiigoInvoiceSyncService
         $this->logs->resolveUnknown($unknown, 'Resuelto reenviando con la misma Idempotency-Key.');
 
         return $response;
+    }
+
+    /**
+     * Reenvía un ajuste de inventario que quedó sin respuesta (misma clave y
+     * payload). Si Siigo lo rechaza, se cierra y el flujo crea uno nuevo.
+     */
+    private function replayUnknownAdjustment(?IntegrationLog $log, IntegrationLog $unknown): void
+    {
+        $body = (array) ($unknown->error_details['body'] ?? []);
+        $key = (string) ($body['idempotency_key'] ?? '');
+        $payload = $body['payload'] ?? null;
+
+        if ($key === '' || ! is_array($payload)) {
+            $this->logs->resolveUnknown($unknown, 'Ajuste sin clave para reenviar; se creará de nuevo.');
+
+            return;
+        }
+
+        try {
+            $response = $this->adjustments->post($payload, $key);
+        } catch (SiigoInvoiceOutcomeUnknownException $e) {
+            throw $e;
+        } catch (ExternalApiException $e) {
+            $this->logs->resolveUnknown($unknown, 'Reenvío del ajuste rechazado por Siigo; se crea de nuevo. '.$e->getMessage());
+
+            return;
+        }
+
+        $this->logs->adjustmentCreated($log, (string) $response['id']);
+        $this->logs->resolveUnknown($unknown, 'Ajuste resuelto reenviando con la misma Idempotency-Key.');
+    }
+
+    /**
+     * Crea en Siigo la entrada de inventario de esta factura, una sola vez.
+     *
+     * @param  array<int, array{code:string, stock_control:bool, zoho_item_id:string}>  $resolved
+     */
+    private function ensureInventoryAdjustment(
+        ?IntegrationLog $log,
+        array $invoice,
+        array $resolved,
+        string $organizationId,
+        string $invoiceId,
+        string $date,
+    ): ?string {
+        if (($log?->siigo_adjustment_id ?? '') !== '') {
+            return $log->siigo_adjustment_id; // Ya resuelto en este intento (reenvío).
+        }
+
+        $previous = $this->logs->findPreviousAdjustment(
+            IntegrationType::ZohoSiigo, $organizationId, $invoiceId, $log?->id,
+        );
+        if ($previous !== null) {
+            $this->logs->adjustmentCreated($log, (string) $previous->siigo_adjustment_id);
+
+            return (string) $previous->siigo_adjustment_id;
+        }
+
+        $payload = $this->adjustments->buildPayload($organizationId, $invoice, $resolved, $date);
+        if ($payload === null) {
+            return null; // Solo servicios: nada que sumar al inventario.
+        }
+
+        $response = $this->adjustments->post(
+            $payload,
+            SiigoInvoiceService::idempotencyKey('AJ', $organizationId.'|'.$invoiceId.'|'.($log?->id ?? uniqid('', true))),
+        );
+        $adjustmentId = (string) $response['id'];
+        $this->logs->adjustmentCreated($log, $adjustmentId);
+
+        return $adjustmentId;
     }
 
     /**
@@ -269,7 +347,16 @@ class ZohoToSiigoInvoiceSyncService
             );
         }
 
-        $items = $this->siigoInvoices->buildItemsFromZohoInvoice($invoice);
+        if (SiigoInventoryAdjustmentService::isEnabled()) {
+            $this->adjustments->assertConfigured();
+        }
+
+        // Modo per_product: cada artículo de Zoho se busca o crea en Siigo.
+        $resolved = SiigoProductService::isPerProductMode()
+            ? $this->products->resolveLines($organizationId, (array) ($invoice['line_items'] ?? []))
+            : [];
+
+        $items = $this->siigoInvoices->buildItemsFromZohoInvoice($invoice, $resolved);
         if (empty($items)) {
             throw new InvalidArgumentException('La factura de Zoho no tiene ítems para sincronizar.');
         }
@@ -282,6 +369,11 @@ class ZohoToSiigoInvoiceSyncService
             $total,
             $this->resolveDueDate($invoice, $siigoDate),
         );
+
+        if (SiigoInventoryAdjustmentService::isEnabled()) {
+            // La entrada va ANTES de la factura para que haya existencias en la bodega.
+            $this->ensureInventoryAdjustment($log, $invoice, $resolved, $organizationId, $invoiceId, $siigoDate);
+        }
 
         $dto = new SiigoInvoicePayload(
             documentId: (int) config('siigo.document_id'),
@@ -333,6 +425,7 @@ class ZohoToSiigoInvoiceSyncService
             'message' => 'Factura sincronizada correctamente.',
             'siigo_invoice_id' => $siigoInvoiceId,
             'siigo_invoice_link' => $linkToStore,
+            'siigo_adjustment_id' => $log?->siigo_adjustment_id,
             'hub_build' => \App\Services\SiigoInvoiceService::HUB_BUILD,
             'log_id' => $log?->id,
         ];

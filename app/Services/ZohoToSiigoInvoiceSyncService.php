@@ -6,10 +6,13 @@ use App\DTOs\SiigoInvoicePayload;
 use App\Enums\IntegrationType;
 use App\Exceptions\ExternalApiException;
 use App\Exceptions\InvoiceAlreadySyncedException;
+use App\Exceptions\SiigoInvoiceOutcomeUnknownException;
+use App\Exceptions\SyncBlockedException;
 use App\Models\IntegrationLog;
 use App\Support\SiigoIdTypeMapper;
 use App\Support\ZohoCustomFieldHelper;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Cache;
 use InvalidArgumentException;
 
 class ZohoToSiigoInvoiceSyncService
@@ -29,6 +32,33 @@ class ZohoToSiigoInvoiceSyncService
      */
     public function sync(string $organizationId, string $invoiceId): array
     {
+        // Evita que dos clics casi simultáneos creen dos facturas en Siigo.
+        $lock = Cache::lock(
+            'sync:zoho-siigo:'.sha1($organizationId.'|'.$invoiceId),
+            (int) config('siigo.timeout', 30) * 4 + 60,
+        );
+
+        if (! $lock->get()) {
+            return [
+                'success' => false,
+                'message' => 'Esta factura ya se está sincronizando. Espera unos segundos y revisa el campo de link antes de volver a intentar.',
+                'details' => ['reason' => 'in_progress'],
+                'hub_build' => SiigoInvoiceService::HUB_BUILD,
+            ];
+        }
+
+        try {
+            return $this->syncLocked($organizationId, $invoiceId);
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * @return array{success:bool,message:string,siigo_invoice_id?:string,siigo_invoice_link?:string,details?:array,log_id?:int}
+     */
+    private function syncLocked(string $organizationId, string $invoiceId): array
+    {
         $log = $this->logs->start(
             IntegrationType::ZohoSiigo,
             'invoice_sync',
@@ -37,8 +67,42 @@ class ZohoToSiigoInvoiceSyncService
             ['organization_id' => $organizationId, 'invoice_id' => $invoiceId],
         );
 
+        if ($log === null) {
+            // Sin registro en BD no podemos detectar intentos previos: mejor no crear nada.
+            return [
+                'success' => false,
+                'message' => 'No se pudo registrar el intento en la base de datos; se canceló para evitar facturas duplicadas. Revisa la conexión a la BD del hub.',
+                'details' => ['reason' => 'log_unavailable'],
+                'hub_build' => SiigoInvoiceService::HUB_BUILD,
+            ];
+        }
+
         try {
             return $this->run($log, $organizationId, $invoiceId);
+        } catch (SyncBlockedException $e) {
+            $payload = [
+                'success' => false,
+                'message' => $e->getMessage(),
+                'details' => ['reason' => 'blocked_unknown_outcome', 'blocking_log_id' => $e->blockingLogId],
+                'hub_build' => SiigoInvoiceService::HUB_BUILD,
+                'log_id' => $log->id,
+            ];
+            $this->logs->skipped($log, $e->getMessage(), $payload);
+
+            return $payload;
+        } catch (SiigoInvoiceOutcomeUnknownException $e) {
+            $message = 'Siigo no respondió al crear la factura; pudo haberla creado. Verifica en Siigo antes de reintentar. '
+                .'Si NO se creó, desbloquea con: php artisan sync:reset '.$organizationId.' '.$invoiceId;
+            $payload = [
+                'success' => false,
+                'message' => $message,
+                'details' => ['reason' => 'unknown_outcome'] + $e->context(),
+                'hub_build' => SiigoInvoiceService::HUB_BUILD,
+                'log_id' => $log->id,
+            ];
+            $this->logs->unknown($log, $e->getMessage(), $e->context(), $payload);
+
+            return $payload;
         } catch (InvoiceAlreadySyncedException $e) {
             $payload = [
                 'success' => false,
@@ -95,6 +159,26 @@ class ZohoToSiigoInvoiceSyncService
         $existingLink = ZohoCustomFieldHelper::getValue($invoice, $linkApiName);
         if ($existingLink !== null) {
             throw new InvoiceAlreadySyncedException($existingLink);
+        }
+
+        // Un intento anterior ya creó la factura en Siigo pero no alcanzó a guardar
+        // el link en Zoho: no crear otra, solo completar el paso pendiente.
+        $previous = $this->logs->findPreviousSiigoInvoice(
+            IntegrationType::ZohoSiigo, $organizationId, $invoiceId, $log?->id,
+        );
+        if ($previous !== null) {
+            return $this->completePreviousSync($log, $previous, $organizationId, $invoiceId, $linkApiName);
+        }
+
+        $unknown = $this->logs->findUnknownAttempt(
+            IntegrationType::ZohoSiigo, $organizationId, $invoiceId, $log?->id,
+        );
+        if ($unknown !== null) {
+            throw new SyncBlockedException(
+                'Un intento anterior (log #'.$unknown->id.') no recibió respuesta de Siigo y la factura pudo haberse creado. '
+                .'Verifica en Siigo. Si NO existe, desbloquea con: php artisan sync:reset '.$organizationId.' '.$invoiceId,
+                $unknown->id,
+            );
         }
 
         $contactId = (string) ($invoice['customer_id'] ?? '');
@@ -178,16 +262,9 @@ class ZohoToSiigoInvoiceSyncService
         }
 
         $linkToStore = $siigoInvoiceLink ?? $siigoInvoiceId;
-        $customFieldId = $this->zoho->findCustomFieldId($organizationId, 'invoice', $linkApiName);
+        $this->logs->siigoCreated($log, $siigoInvoiceId, $linkToStore);
 
-        if ($customFieldId !== null) {
-            $this->zoho->updateInvoiceCustomField(
-                $organizationId,
-                $invoiceId,
-                $customFieldId,
-                $linkToStore,
-            );
-        }
+        $this->storeLinkInZoho($organizationId, $invoiceId, $linkApiName, $siigoInvoiceId, $linkToStore);
 
         $payload = [
             'success' => true,
@@ -201,6 +278,71 @@ class ZohoToSiigoInvoiceSyncService
         $this->logs->success($log, $payload, 'Factura sincronizada correctamente.', $siigoInvoiceId);
 
         return $payload;
+    }
+
+    private function completePreviousSync(
+        ?IntegrationLog $log,
+        IntegrationLog $previous,
+        string $organizationId,
+        string $invoiceId,
+        string $linkApiName,
+    ): array {
+        $siigoInvoiceId = (string) $previous->siigo_invoice_id;
+        $link = (string) (($previous->response_payload['siigo_invoice_link'] ?? null) ?: $siigoInvoiceId);
+
+        $this->storeLinkInZoho($organizationId, $invoiceId, $linkApiName, $siigoInvoiceId, $link);
+
+        $message = 'La factura ya existía en Siigo (log #'.$previous->id.'); no se creó otra. Se guardó el link en Zoho.';
+        $payload = [
+            'success' => true,
+            'message' => $message,
+            'siigo_invoice_id' => $siigoInvoiceId,
+            'siigo_invoice_link' => $link,
+            'details' => ['reason' => 'recovered_previous', 'previous_log_id' => $previous->id],
+            'hub_build' => SiigoInvoiceService::HUB_BUILD,
+            'log_id' => $log?->id,
+        ];
+
+        $this->logs->success($log, $payload, $message, $siigoInvoiceId);
+
+        return $payload;
+    }
+
+    /**
+     * Guarda el link en Zoho. Si no se puede, falla con un mensaje que dice
+     * explícitamente que la factura YA existe en Siigo (el reintento no la duplica).
+     */
+    private function storeLinkInZoho(
+        string $organizationId,
+        string $invoiceId,
+        string $linkApiName,
+        string $siigoInvoiceId,
+        string $link,
+    ): void {
+        $prefix = 'La factura SÍ se creó en Siigo (ID '.$siigoInvoiceId.'), pero ';
+        $suffix = ' Puedes volver a pulsar el botón: el hub no la duplicará y reintentará guardar el link.';
+
+        $customFieldId = $this->zoho->findCustomFieldId($organizationId, 'invoice', $linkApiName);
+        if ($customFieldId === null) {
+            throw new ExternalApiException(
+                $prefix.'no se encontró el campo personalizado "'.$linkApiName.'" en las facturas de Zoho para guardar el link.'.$suffix,
+                'zoho',
+                null,
+                ['siigo_invoice_id' => $siigoInvoiceId, 'siigo_invoice_link' => $link],
+            );
+        }
+
+        try {
+            $this->zoho->updateInvoiceCustomField($organizationId, $invoiceId, $customFieldId, $link);
+        } catch (ExternalApiException $e) {
+            throw new ExternalApiException(
+                $prefix.'no se pudo guardar el link en Zoho: '.$e->getMessage().$suffix,
+                'zoho',
+                $e->statusCode,
+                ['siigo_invoice_id' => $siigoInvoiceId, 'siigo_invoice_link' => $link, 'zoho' => $e->responseBody],
+                $e,
+            );
+        }
     }
 
     private function resolveInvoiceDate(array $invoice): string

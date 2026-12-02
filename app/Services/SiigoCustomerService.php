@@ -137,13 +137,35 @@ class SiigoCustomerService
         ];
 
         foreach ($candidates as $raw) {
-            $number = preg_replace('/\D+/', '', (string) ($raw ?? ''));
-            if (is_string($number) && strlen($number) >= 7) {
-                return ['number' => substr($number, 0, 10)];
+            $number = $this->normalizePhone((string) ($raw ?? ''));
+            if ($number !== null) {
+                return ['number' => $number];
             }
         }
 
         return null;
+    }
+
+    /**
+     * Deja el número en máximo 10 dígitos sin el indicativo de Colombia.
+     * Ej: "+57 300 123 4567" → "3001234567" (antes quedaba "5730012345").
+     */
+    public function normalizePhone(string $raw): ?string
+    {
+        $digits = preg_replace('/\D+/', '', $raw);
+        if (! is_string($digits)) {
+            return null;
+        }
+
+        if (strlen($digits) > 10 && str_starts_with($digits, '57')) {
+            $digits = substr($digits, 2);
+        }
+        if (strlen($digits) > 10) {
+            // Otro indicativo o prefijo: los últimos 10 dígitos son el número local.
+            $digits = substr($digits, -10);
+        }
+
+        return strlen($digits) >= 7 ? $digits : null;
     }
 
     private function resolveContactPerson(array $contact, array|string $name): ?array

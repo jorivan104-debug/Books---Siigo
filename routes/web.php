@@ -8,7 +8,10 @@ Route::redirect('/', '/setup');
 
 Route::prefix('setup')->name('setup.')->group(function () {
     Route::get('/login', [SetupAuthController::class, 'showLogin'])->name('login');
-    Route::post('/login', [SetupAuthController::class, 'login'])->name('login.submit');
+    // Máx. 5 intentos por minuto por IP: el panel da acceso a tokens de Zoho/Siigo.
+    Route::post('/login', [SetupAuthController::class, 'login'])
+        ->middleware('throttle:5,1')
+        ->name('login.submit');
 
     Route::middleware('setup.auth')->group(function () {
         Route::get('/', [SetupController::class, 'index'])->name('index');

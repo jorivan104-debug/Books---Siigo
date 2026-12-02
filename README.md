@@ -188,10 +188,47 @@ Tabla `integration_logs`:
 | organization_id | ID de la organización Zoho |
 | external_id | `invoice_id` de Zoho |
 | siigo_invoice_id | ID devuelto por Siigo |
+| siigo_adjustment_id | ID del comprobante de ajuste de inventario |
 | request_payload | JSON recibido |
 | response_payload | JSON devuelto |
 | message | Mensaje humano |
 | error_details | JSON con contexto del error |
+
+## Productos e inventario en Siigo
+
+Por defecto (`SIIGO_ITEM_MODE=single`) todas las líneas salen con `SIIGO_DEFAULT_PRODUCT_CODE`. Con `SIIGO_ITEM_MODE=per_product`:
+
+1. Cada artículo de Zoho se busca en Siigo por código y, si no existe, se crea:
+   - `code`: SKU de Zoho sin caracteres especiales (máx. 30). Sin SKU → `Z` + `item_id`.
+   - Clasificación de inventario `SIIGO_ACCOUNT_GROUP_ID`, IVA `SIIGO_TAX_ID_IVA_19`.
+   - Artículos tipo *goods* → `Product` con control de inventario. Tipo *service* → `Service` sin inventario.
+   - La relación artículo Zoho → producto Siigo se guarda en la tabla `siigo_products`.
+2. La factura usa el código de cada producto y la bodega `SIIGO_WAREHOUSE_ID`, así que cada venta descuenta del inventario.
+3. Una línea escrita a mano en Zoho (sin artículo del catálogo) se rechaza, salvo que `SIIGO_DEFAULT_PRODUCT_CODE` esté definido como respaldo.
+
+### Ajuste (entrada) de inventario
+
+Con `SIIGO_INVENTORY_ADJUSTMENT=true`, antes de cada factura se crea un comprobante contable (`POST /v1/journals`, tipo `SIIGO_ADJUSTMENT_DOCUMENT_ID`) que suma a la bodega las cantidades facturadas:
+
+| Línea | Cuenta | Producto | Valor |
+|---|---|---|---|
+| Débito (una por producto con inventario) | `SIIGO_ADJUSTMENT_INVENTORY_ACCOUNT` | código, cantidad, bodega | cantidad × costo |
+| Crédito | `SIIGO_ADJUSTMENT_COUNTER_ACCOUNT` | — | total |
+
+- Tercero del comprobante: `SIIGO_ADJUSTMENT_THIRD_PARTY_ID` (NIT de la empresa).
+- Costo: `purchase_rate` del artículo en Zoho; si no tiene, el precio de venta sin IVA (`SIIGO_ADJUSTMENT_COST_SOURCE=net_price` usa siempre este).
+- Se hace **una sola vez por factura de Zoho**: si la factura falla y se reintenta, se reutiliza el ajuste. Usa `Idempotency-Key` igual que la factura.
+- Las cuentas contables las define tu contador; el hub no las adivina.
+
+### Puesta en marcha
+
+1. En `/setup` → Siigo, copia los IDs de clasificación de inventario, bodega principal y comprobante contable (CC).
+2. Configura las variables de `.env.example` (sección productos y ajuste).
+3. `php artisan migrate --force` (el entrypoint de Docker ya lo hace).
+4. Opcional: `php artisan siigo:sync-products ORGANIZATION_ID --dry-run` para ver los códigos, y luego sin `--dry-run` para crear todos los artículos de una vez.
+5. Activa `SIIGO_ITEM_MODE=per_product` y `SIIGO_INVENTORY_ADJUSTMENT=true`, y prueba con una factura.
+
+`php artisan sync:reset ORG INVOICE` **no** repite el ajuste de inventario de esa factura; agrega `--adjustment` si necesitas que el próximo intento lo cree de nuevo (por ejemplo, si anulaste el comprobante en Siigo).
 
 ### Idempotency-Key y desbloqueo manual
 

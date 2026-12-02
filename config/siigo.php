@@ -58,6 +58,60 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Un producto en Siigo por cada artículo de Zoho
+    |--------------------------------------------------------------------------
+    |
+    | mode:
+    |   single      → comportamiento anterior (SIIGO_DEFAULT_PRODUCT_CODE o SKU).
+    |   per_product → cada artículo de Zoho se busca/crea en Siigo (con control
+    |                 de inventario) y la factura usa su propio código.
+    |
+    | account_group_id → /v1/account-groups (clasificación de inventario, una para todos)
+    | warehouse_id     → /v1/warehouses (bodega principal)
+    |
+    */
+
+    'products' => [
+        'mode' => strtolower((string) env('SIIGO_ITEM_MODE', 'single')),
+        'account_group_id' => env('SIIGO_ACCOUNT_GROUP_ID'),
+        'warehouse_id' => env('SIIGO_WAREHOUSE_ID'),
+        'unit' => env('SIIGO_PRODUCT_UNIT', '94'),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Ajuste de inventario (entrada) antes de cada factura
+    |--------------------------------------------------------------------------
+    |
+    | Requiere SIIGO_ITEM_MODE=per_product. Antes de crear la factura se crea un
+    | comprobante contable (/v1/journals) que suma al inventario las cantidades
+    | facturadas de cada producto con control de inventario, en la bodega
+    | configurada:
+    |   Débito  → inventory_account (cuenta de inventario de la clasificación), por producto
+    |   Crédito → counter_account (contrapartida definida por contabilidad)
+    |
+    | document_id       → /v1/document-types?type=CC
+    | third_party_id    → NIT de la empresa (tercero del comprobante)
+    | cost_source       → purchase_rate (costo del artículo en Zoho) | net_price (precio de venta sin IVA)
+    |                     Con purchase_rate, si el artículo no tiene costo se usa net_price.
+    |
+    */
+
+    'inventory_adjustment' => [
+        'enabled' => in_array(
+            strtolower((string) env('SIIGO_INVENTORY_ADJUSTMENT', 'false')),
+            ['1', 'true', 'yes', 'on'],
+            true
+        ),
+        'document_id' => env('SIIGO_ADJUSTMENT_DOCUMENT_ID'),
+        'inventory_account' => env('SIIGO_ADJUSTMENT_INVENTORY_ACCOUNT'),
+        'counter_account' => env('SIIGO_ADJUSTMENT_COUNTER_ACCOUNT'),
+        'third_party_id' => env('SIIGO_ADJUSTMENT_THIRD_PARTY_ID'),
+        'cost_source' => strtolower((string) env('SIIGO_ADJUSTMENT_COST_SOURCE', 'purchase_rate')),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | IVA forzado (precios Zoho con IVA incluido)
     |--------------------------------------------------------------------------
     |

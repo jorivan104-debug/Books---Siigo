@@ -105,6 +105,59 @@ class IntegrationLogService
     }
 
     /**
+     * Registra el comprobante de ajuste de inventario asociado a esta factura.
+     */
+    public function adjustmentCreated(?IntegrationLog $log, string $adjustmentId): ?IntegrationLog
+    {
+        return $this->safeUpdate($log, ['siigo_adjustment_id' => $adjustmentId]);
+    }
+
+    /**
+     * Ajuste de inventario ya creado para esta factura de Zoho en cualquier
+     * intento anterior (incluso reseteado: un ajuste se hace una sola vez por
+     * factura, salvo `sync:reset --adjustment`).
+     */
+    public function findPreviousAdjustment(
+        IntegrationType $integration,
+        string $organizationId,
+        string $externalId,
+        ?int $excludeLogId = null
+    ): ?IntegrationLog {
+        return IntegrationLog::query()
+            ->where('integration', $integration->value)
+            ->where('organization_id', $organizationId)
+            ->where('external_id', $externalId)
+            ->whereNotNull('siigo_adjustment_id')
+            ->where('siigo_adjustment_id', '!=', '')
+            ->when($excludeLogId !== null, fn ($q) => $q->where('id', '!=', $excludeLogId))
+            ->latest('id')
+            ->first();
+    }
+
+    /**
+     * Olvida los ajustes de inventario de una factura para que el próximo
+     * intento cree uno nuevo. El id queda en el mensaje del log.
+     */
+    public function forgetAdjustments(IntegrationType $integration, string $organizationId, string $externalId): int
+    {
+        $logs = IntegrationLog::query()
+            ->where('integration', $integration->value)
+            ->where('organization_id', $organizationId)
+            ->where('external_id', $externalId)
+            ->whereNotNull('siigo_adjustment_id')
+            ->get();
+
+        foreach ($logs as $log) {
+            $log->update([
+                'message' => trim(($log->message ?? '').' | Ajuste '.$log->siigo_adjustment_id.' olvidado por sync:reset --adjustment', ' |'),
+                'siigo_adjustment_id' => null,
+            ]);
+        }
+
+        return $logs->count();
+    }
+
+    /**
      * Cierra un intento "unknown" que ya se resolvió (reenviado o descartado).
      */
     public function resolveUnknown(IntegrationLog $log, string $message): ?IntegrationLog

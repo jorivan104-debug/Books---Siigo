@@ -76,12 +76,108 @@ class IntegrationLogService
     }
 
     /**
+     * Registra el id de Siigo apenas se crea la factura, antes de escribir en Zoho.
+     * Si el paso de Zoho falla, este registro evita que un reintento la duplique.
+     */
+    public function siigoCreated(?IntegrationLog $log, string $siigoInvoiceId, string $siigoInvoiceLink): ?IntegrationLog
+    {
+        return $this->safeUpdate($log, [
+            'siigo_invoice_id' => $siigoInvoiceId,
+            'response_payload' => [
+                'siigo_invoice_id' => $siigoInvoiceId,
+                'siigo_invoice_link' => $siigoInvoiceLink,
+            ],
+        ]);
+    }
+
+    public function unknown(
+        ?IntegrationLog $log,
+        string $message,
+        array $errorDetails = [],
+        array $responsePayload = []
+    ): ?IntegrationLog {
+        return $this->safeUpdate($log, [
+            'status' => SyncStatus::Unknown->value,
+            'message' => $message,
+            'error_details' => $errorDetails,
+            'response_payload' => $responsePayload,
+        ]);
+    }
+
+    /**
+     * Intento anterior que YA creó la factura en Siigo (aunque luego fallara Zoho).
+     */
+    public function findPreviousSiigoInvoice(
+        IntegrationType $integration,
+        string $organizationId,
+        string $externalId,
+        ?int $excludeLogId = null
+    ): ?IntegrationLog {
+        return $this->previousAttempts($integration, $organizationId, $externalId, $excludeLogId)
+            ->whereNotNull('siigo_invoice_id')
+            ->where('siigo_invoice_id', '!=', '')
+            ->latest('id')
+            ->first();
+    }
+
+    /**
+     * Intento anterior en el que Siigo no respondió: resultado incierto.
+     */
+    public function findUnknownAttempt(
+        IntegrationType $integration,
+        string $organizationId,
+        string $externalId,
+        ?int $excludeLogId = null
+    ): ?IntegrationLog {
+        return $this->previousAttempts($integration, $organizationId, $externalId, $excludeLogId)
+            ->where('status', SyncStatus::Unknown->value)
+            ->latest('id')
+            ->first();
+    }
+
+    /**
+     * Marca como "reset" los intentos que bloquean una factura. Devuelve cuántos.
+     */
+    public function reset(IntegrationType $integration, string $organizationId, string $externalId): int
+    {
+        return $this->previousAttempts($integration, $organizationId, $externalId, null)
+            ->where(function ($q) {
+                $q->where('status', SyncStatus::Unknown->value)
+                    ->orWhere(fn ($q) => $q->whereNotNull('siigo_invoice_id')->where('siigo_invoice_id', '!=', ''));
+            })
+            ->update(['status' => SyncStatus::Reset->value]);
+    }
+
+    private function previousAttempts(
+        IntegrationType $integration,
+        string $organizationId,
+        string $externalId,
+        ?int $excludeLogId
+    ): \Illuminate\Database\Eloquent\Builder {
+        return IntegrationLog::query()
+            ->where('integration', $integration->value)
+            ->where('organization_id', $organizationId)
+            ->where('external_id', $externalId)
+            ->where('status', '!=', SyncStatus::Reset->value)
+            ->when($excludeLogId !== null, fn ($q) => $q->where('id', '!=', $excludeLogId));
+    }
+
+    /**
      * @param  array<string, mixed>  $attributes
      */
     private function safeUpdate(?IntegrationLog $log, array $attributes): ?IntegrationLog
     {
         if ($log === null) {
             return null;
+        }
+
+        // Nunca perder el id/link de Siigo ya registrado (lo necesita la recuperación).
+        if (array_key_exists('response_payload', $attributes) && is_array($log->response_payload)) {
+            foreach (['siigo_invoice_id', 'siigo_invoice_link'] as $key) {
+                if (isset($log->response_payload[$key]) && ! isset($attributes['response_payload'][$key])) {
+                    $attributes['response_payload'][$key] = $log->response_payload[$key];
+                }
+            }
         }
 
         try {

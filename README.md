@@ -4,7 +4,7 @@ API Laravel 12 que actúa como puente entre **Zoho Books** y **Siigo Nube** (y f
 
 ## Stack
 
-- PHP 8.3
+- PHP 8.4 (las dependencias en `vendor/` requieren >= 8.4.1)
 - Laravel 12
 - MySQL u PostgreSQL para logs (SQLite para desarrollo local)
 - Docker + nginx + php-fpm + supervisord (listo para Coolify)
@@ -163,13 +163,16 @@ docker-compose.yml
 
 1. Zoho llama al endpoint con `organization_id` + `invoice_id`.
 2. La API valida el header `X-INTEGRATION-KEY`.
-3. Se crea un log `pending` en `integration_logs`.
+3. Se toma un bloqueo por factura: si llega un segundo clic mientras la primera sincronización corre, responde `in_progress` sin crear nada.
+4. Se crea un log `pending` en `integration_logs` (si la BD no está disponible, se cancela para no arriesgar duplicados).
 4. Se refresca el `access_token` de Zoho y se consultan la factura y su contacto.
 5. Se leen los custom fields del contacto: `cf_tipo_de_identificaci_n` y `cf_n_mero_de_identificaci_n`.
 6. Si la factura ya tiene `cf_linkdefacturasiigo`, se marca como `skipped` y se devuelve el link existente.
+   - Si un intento anterior ya creó la factura en Siigo pero no guardó el link en Zoho, **no se crea otra**: solo se guarda el link (`recovered_previous`).
+   - Si un intento anterior quedó sin respuesta de Siigo (estado `unknown`), se bloquea hasta verificar en Siigo (ver abajo).
 7. Se autentica en Siigo. Si el cliente no existe por número de identificación, se incluye el objeto `customer` completo en el POST de la factura para crearlo inline.
 8. Se mapean los `line_items` a `items` de Siigo aplicando `siigo_product_map` y el IVA 19% cuando `tax_percentage > 0`.
-9. Se crea la factura en Siigo (`POST /v1/invoices`).
+9. Se crea la factura en Siigo (`POST /v1/invoices`). Si Siigo responde `invalid_total_payments` y su total difiere en más de `SIIGO_PAYMENT_TOLERANCE` pesos (5 por defecto), se rechaza en vez de aceptar su total. Apenas se crea, se guarda el ID de Siigo en el log.
 10. Se actualiza Zoho con el link de la factura Siigo en el custom field `cf_linkdefacturasiigo`.
 11. Se devuelve el JSON estándar a Zoho y se persiste el log `success`.
 
@@ -181,7 +184,7 @@ Tabla `integration_logs`:
 |---|---|
 | integration | `zoho_siigo`, `shopify`, etc. |
 | operation | `invoice_sync` |
-| status | `pending` / `success` / `failed` / `skipped` |
+| status | `pending` / `success` / `failed` / `skipped` / `unknown` / `reset` |
 | organization_id | ID de la organización Zoho |
 | external_id | `invoice_id` de Zoho |
 | siigo_invoice_id | ID devuelto por Siigo |
@@ -189,6 +192,21 @@ Tabla `integration_logs`:
 | response_payload | JSON devuelto |
 | message | Mensaje humano |
 | error_details | JSON con contexto del error |
+
+### Facturas bloqueadas (`unknown`)
+
+Si Siigo no responde al crear la factura (timeout, conexión cortada, HTTP 502/504), no se sabe si la creó. El hub bloquea esa factura para que un nuevo clic no la duplique. Para desbloquear:
+
+1. Busca la factura en Siigo.
+2. Si **no** existe (o la anulaste), ejecuta en el contenedor:
+
+   ```bash
+   php artisan sync:reset ORGANIZATION_ID INVOICE_ID
+   ```
+
+3. Vuelve a pulsar el botón en Zoho.
+
+Si **sí** existe, copia su link al campo `cf_linkdefacturasiigo` de la factura en Zoho.
 
 ## Llamar desde Zoho Books
 

@@ -157,6 +157,10 @@ return [
         'date_mode' => env('SIIGO_INVOICE_DATE_MODE', 'today'),
         'date_max_days_past' => (int) env('SIIGO_INVOICE_DATE_MAX_DAYS_PAST', 3),
         'date_max_days_future' => (int) env('SIIGO_INVOICE_DATE_MAX_DAYS_FUTURE', 0),
+        // Diferencia máxima (en pesos) aceptada entre el pago que enviamos y el total
+        // que Siigo calcula. Si Siigo responde invalid_total_payments con una
+        // diferencia mayor, NO se reintenta: indica precios/IVA mal configurados.
+        'payment_tolerance' => (float) env('SIIGO_PAYMENT_TOLERANCE', 5),
     ],
 
     /*

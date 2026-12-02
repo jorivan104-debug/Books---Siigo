@@ -4,6 +4,8 @@ namespace App\Services;
 
 use App\DTOs\SiigoInvoicePayload;
 use App\Exceptions\ExternalApiException;
+use App\Exceptions\SiigoInvoiceOutcomeUnknownException;
+use Illuminate\Http\Client\ConnectionException;
 use InvalidArgumentException;
 use Throwable;
 
@@ -360,6 +362,25 @@ class SiigoInvoiceService
         // Si el total de pagos no cuadra, reintentar 1 vez con el total que Siigo calculó.
         $calculated = $this->extractCalculatedInvoiceTotal($body['detail'] ?? '');
         if ($calculated !== null && $this->isInvalidTotalPayments($body['detail'] ?? '')) {
+            $sent = (float) ($payload->payments[0]['value'] ?? 0);
+            $tolerance = max(0.0, (float) config('siigo.invoice.payment_tolerance', 5));
+            if (abs($calculated - $sent) > $tolerance) {
+                // Una diferencia grande no es redondeo: precios o IVA mal configurados.
+                // No se acepta el total de Siigo a ciegas.
+                throw new ExternalApiException(
+                    'El total que calcula Siigo ('.number_format($calculated, 2, '.', '')
+                    .') no coincide con el de la factura ('.number_format($sent, 2, '.', '')
+                    .'); diferencia mayor a la tolerancia de '.$tolerance
+                    .'. Revisa precios, impuestos (SIIGO_TAX_ID_IVA_19 / SIIGO_IVA_RATE) o productos. No se creó la factura. ['.self::HUB_BUILD.']',
+                    'siigo',
+                    $body['status'] ?? null,
+                    array_merge(
+                        is_array($body['json'] ?? null) ? $body['json'] : ['raw' => $body['raw'] ?? ''],
+                        ['_request' => $payload->toArray(), '_hub_build' => self::HUB_BUILD],
+                    ),
+                );
+            }
+
             $retryPayload = $this->withPaymentValue($payload, $calculated);
             $retry = $this->postInvoice($retryPayload);
             if ($retry['ok']) {
@@ -396,12 +417,35 @@ class SiigoInvoiceService
         try {
             $response = $this->http->post('v1/invoices', $payload->toArray());
         } catch (Throwable $e) {
+            $context = ['payload' => $payload->toArray(), '_hub_build' => self::HUB_BUILD];
+
+            if ($this->isConnectionFailure($e)) {
+                // Timeout / conexión cortada: Siigo pudo haber creado la factura.
+                throw new SiigoInvoiceOutcomeUnknownException(
+                    'Sin respuesta de Siigo creando la factura: '.$e->getMessage().' ['.self::HUB_BUILD.']',
+                    'siigo',
+                    null,
+                    $context,
+                    $e,
+                );
+            }
+
             throw new ExternalApiException(
-                'Error de red creando la factura en Siigo: '.$e->getMessage().' ['.self::HUB_BUILD.']',
+                'Error creando la factura en Siigo: '.$e->getMessage().' ['.self::HUB_BUILD.']',
                 'siigo',
-                null,
-                ['payload' => $payload->toArray(), '_hub_build' => self::HUB_BUILD],
+                $e instanceof ExternalApiException ? $e->statusCode : null,
+                $context,
                 $e,
+            );
+        }
+
+        // 502/504: el gateway cortó, pero Siigo pudo haber procesado la factura.
+        if (in_array($response->status(), [502, 504], true)) {
+            throw new SiigoInvoiceOutcomeUnknownException(
+                'Siigo respondió HTTP '.$response->status().' creando la factura; el resultado es incierto. ['.self::HUB_BUILD.']',
+                'siigo',
+                $response->status(),
+                ['payload' => $payload->toArray(), 'raw' => mb_substr((string) $response->body(), 0, 500), '_hub_build' => self::HUB_BUILD],
             );
         }
 
@@ -448,6 +492,17 @@ class SiigoInvoiceService
             sendToDian: $payload->sendToDian,
             sendMail: $payload->sendMail,
         );
+    }
+
+    private function isConnectionFailure(Throwable $e): bool
+    {
+        for ($current = $e; $current !== null; $current = $current->getPrevious()) {
+            if ($current instanceof ConnectionException) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function isInvalidTotalPayments(string $detail): bool

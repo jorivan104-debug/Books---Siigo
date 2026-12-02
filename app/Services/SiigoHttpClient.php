@@ -34,9 +34,10 @@ class SiigoHttpClient
     private function send(string $method, string $path, array $options = [], bool $allowRetry = true): Response
     {
         $url = $this->url($path);
+        // Fuera del try: un fallo de autenticación no es un "error de red".
+        $client = $this->authenticatedClient();
 
         try {
-            $client = $this->authenticatedClient();
             $response = match ($method) {
                 'get' => $client->get($url, $options['query'] ?? []),
                 'post' => $client->post($url, $options['json'] ?? []),

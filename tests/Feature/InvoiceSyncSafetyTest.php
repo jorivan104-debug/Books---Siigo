@@ -80,8 +80,13 @@ class InvoiceSyncSafetyTest extends TestCase
 
     private int $invoicePosts = 0;
 
+    /** @var list<string> */
+    private array $idempotencyKeys = [];
+
     /** @var callable */
     private $invoiceResponder;
+
+    private bool $fakeRegistered = false;
 
     private function invoicePosts(): int
     {
@@ -95,12 +100,19 @@ class InvoiceSyncSafetyTest extends TestCase
     {
         $this->invoiceResponder = is_callable($invoiceResponse) ? $invoiceResponse : fn () => $invoiceResponse;
 
+        // Laravel ejecuta TODOS los fakes registrados: registrar solo una vez.
+        if ($this->fakeRegistered) {
+            return;
+        }
+        $this->fakeRegistered = true;
+
         Http::fake(function (Request $request) {
             if (str_contains($request->url(), '/v1/customers')) {
                 return Http::response(['results' => []]);
             }
             if ($request->method() === 'POST' && str_ends_with($request->url(), '/v1/invoices')) {
                 $this->invoicePosts++;
+                $this->idempotencyKeys[] = $request->header('Idempotency-Key')[0] ?? '';
 
                 return ($this->invoiceResponder)();
             }
@@ -151,7 +163,17 @@ class InvoiceSyncSafetyTest extends TestCase
         $this->assertSame('S-1', IntegrationLog::latest('id')->first()->siigo_invoice_id);
     }
 
-    public function test_timeout_blocks_retries_until_reset(): void
+    public function test_every_attempt_sends_an_idempotency_key(): void
+    {
+        $this->fakeSiigo(Http::response(['id' => 'S-1']));
+
+        $this->sync();
+
+        $this->assertCount(1, $this->idempotencyKeys);
+        $this->assertMatchesRegularExpression('/^[A-Z0-9a-z]{3,30}$/', $this->idempotencyKeys[0]);
+    }
+
+    public function test_timeout_is_replayed_with_same_key_and_payload(): void
     {
         $this->fakeSiigo(fn () => throw new ConnectionException('cURL error 28: timed out'));
 
@@ -160,18 +182,62 @@ class InvoiceSyncSafetyTest extends TestCase
         $this->assertSame('unknown_outcome', $first['details']['reason']);
         $this->assertSame(SyncStatus::Unknown->value, IntegrationLog::latest('id')->first()->status);
 
+        // Siigo sí la había creado: con la misma clave devuelve la existente.
+        $this->fakeSiigo(Http::response(['id' => 'S-1', 'metadata' => ['public_url' => 'https://siigo/S-1']]));
         $second = $this->sync();
-        $this->assertFalse($second['success']);
-        $this->assertSame('blocked_unknown_outcome', $second['details']['reason']);
-        $this->assertSame(1, $this->invoicePosts(), 'Bloqueado: no debe volver a llamar a Siigo');
+
+        $this->assertTrue($second['success']);
+        $this->assertSame('S-1', $second['siigo_invoice_id']);
+        $this->assertSame(2, $this->invoicePosts());
+        $this->assertSame($this->idempotencyKeys[0], $this->idempotencyKeys[1], 'El reenvío debe usar la misma clave');
+        $this->assertSame(['https://siigo/S-1'], $this->zohoLinksSaved);
+        $this->assertSame(0, IntegrationLog::where('status', SyncStatus::Unknown->value)->count());
+
+        // Un tercer clic ya no vuelve a llamar a Siigo.
+        $this->sync();
+        $this->assertSame(2, $this->invoicePosts());
+    }
+
+    public function test_rejected_replay_creates_fresh_invoice_with_new_key(): void
+    {
+        $this->fakeSiigo(fn () => throw new ConnectionException('timed out'));
+        $this->sync();
+
+        $calls = 0;
+        $this->fakeSiigo(function () use (&$calls) {
+            $calls++;
+
+            return $calls === 1
+                ? Http::response(['Errors' => [['Code' => 'invalid_date', 'Message' => 'fecha']]], 400)
+                : Http::response(['id' => 'S-9']);
+        });
+
+        $result = $this->sync();
+
+        $this->assertTrue($result['success']);
+        $this->assertSame('S-9', $result['siigo_invoice_id']);
+        $this->assertSame(3, $this->invoicePosts());
+        $this->assertSame($this->idempotencyKeys[0], $this->idempotencyKeys[1]);
+        $this->assertNotSame($this->idempotencyKeys[1], $this->idempotencyKeys[2]);
+    }
+
+    public function test_legacy_unknown_without_key_stays_blocked_until_reset(): void
+    {
+        IntegrationLog::create([
+            'integration' => 'zoho_siigo', 'operation' => 'invoice_sync', 'status' => SyncStatus::Unknown->value,
+            'organization_id' => self::ORG, 'external_id' => self::INVOICE, 'error_details' => ['body' => []],
+        ]);
+        $this->fakeSiigo(Http::response(['id' => 'S-2']));
+
+        $blocked = $this->sync();
+        $this->assertSame('blocked_unknown_outcome', $blocked['details']['reason']);
+        $this->assertSame(0, $this->invoicePosts());
 
         $this->artisan('sync:reset', ['organization_id' => self::ORG, 'invoice_id' => self::INVOICE, '--force' => true])
             ->assertSuccessful();
 
-        $this->fakeSiigo(Http::response(['id' => 'S-2']));
-        $third = $this->sync();
-        $this->assertTrue($third['success']);
-        $this->assertSame('S-2', $third['siigo_invoice_id']);
+        $this->assertTrue($this->sync()['success']);
+        $this->assertSame(1, $this->invoicePosts());
     }
 
     public function test_gateway_timeout_is_treated_as_unknown(): void

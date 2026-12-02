@@ -18,9 +18,12 @@ class SiigoHttpClient
         return $this->send('get', $path, ['query' => $query]);
     }
 
-    public function post(string $path, array $body = []): Response
+    /**
+     * @param  array<string, string>  $headers  p. ej. ['Idempotency-Key' => '...']
+     */
+    public function post(string $path, array $body = [], array $headers = []): Response
     {
-        return $this->send('post', $path, ['json' => $body]);
+        return $this->send('post', $path, ['json' => $body, 'headers' => $headers]);
     }
 
     public function put(string $path, array $body = []): Response
@@ -29,13 +32,16 @@ class SiigoHttpClient
     }
 
     /**
-     * @param  array{query?: array<string, mixed>, json?: array<string, mixed>}  $options
+     * @param  array{query?: array<string, mixed>, json?: array<string, mixed>, headers?: array<string, string>}  $options
      */
     private function send(string $method, string $path, array $options = [], bool $allowRetry = true): Response
     {
         $url = $this->url($path);
         // Fuera del try: un fallo de autenticación no es un "error de red".
         $client = $this->authenticatedClient();
+        if (! empty($options['headers'])) {
+            $client = $client->withHeaders($options['headers']);
+        }
 
         try {
             $response = match ($method) {

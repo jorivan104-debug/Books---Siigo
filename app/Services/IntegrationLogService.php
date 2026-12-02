@@ -105,6 +105,17 @@ class IntegrationLogService
     }
 
     /**
+     * Cierra un intento "unknown" que ya se resolvió (reenviado o descartado).
+     */
+    public function resolveUnknown(IntegrationLog $log, string $message): ?IntegrationLog
+    {
+        return $this->safeUpdate($log, [
+            'status' => SyncStatus::Failed->value,
+            'message' => trim(($log->message ?? '').' | '.$message, ' |'),
+        ]);
+    }
+
+    /**
      * Intento anterior que YA creó la factura en Siigo (aunque luego fallara Zoho).
      */
     public function findPreviousSiigoInvoice(

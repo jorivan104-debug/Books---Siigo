@@ -351,9 +351,19 @@ class SiigoInvoiceService
         return [$payment];
     }
 
-    public function create(SiigoInvoicePayload $payload): array
+    /**
+     * Clave Idempotency-Key de Siigo: alfanumérica, máx. 30 caracteres.
+     * Si se reenvía la misma clave y la factura ya existe, Siigo devuelve la
+     * existente en vez de crear otra.
+     */
+    public static function idempotencyKey(string $prefix, string $seed): string
     {
-        $body = $this->postInvoice($payload);
+        return strtoupper(substr($prefix, 0, 2)).substr(sha1($seed), 0, 26);
+    }
+
+    public function create(SiigoInvoicePayload $payload, string $idempotencyKey): array
+    {
+        $body = $this->postInvoice($payload->toArray(), $idempotencyKey);
 
         if ($body['ok']) {
             return $body['json'] ?? [];
@@ -382,7 +392,8 @@ class SiigoInvoiceService
             }
 
             $retryPayload = $this->withPaymentValue($payload, $calculated);
-            $retry = $this->postInvoice($retryPayload);
+            // Payload distinto → clave distinta (la original quedó asociada al rechazo).
+            $retry = $this->postInvoice($retryPayload->toArray(), $idempotencyKey.'R');
             if ($retry['ok']) {
                 return $retry['json'] ?? [];
             }
@@ -410,14 +421,41 @@ class SiigoInvoiceService
     }
 
     /**
+     * Reenvía exactamente el mismo payload con la misma clave de un intento sin
+     * respuesta. Si Siigo ya la había creado, devuelve esa factura; si no, la crea.
+     *
+     * @param  array<string, mixed>  $body
+     */
+    public function replay(array $body, string $idempotencyKey): array
+    {
+        $result = $this->postInvoice($body, $idempotencyKey);
+        if ($result['ok']) {
+            return $result['json'] ?? [];
+        }
+
+        throw new ExternalApiException(
+            'Siigo rechazó el reintento de la factura.'.($result['detail'] ?? '').' ['.self::HUB_BUILD.']',
+            'siigo',
+            $result['status'] ?? null,
+            array_merge(
+                is_array($result['json'] ?? null) ? $result['json'] : ['raw' => $result['raw'] ?? ''],
+                ['_request' => $body, '_hub_build' => self::HUB_BUILD],
+            ),
+        );
+    }
+
+    /**
+     * @param  array<string, mixed>  $body
      * @return array{ok:bool,status?:int,json?:array<string,mixed>|null,raw?:string,detail?:string}
      */
-    private function postInvoice(SiigoInvoicePayload $payload): array
+    private function postInvoice(array $body, string $idempotencyKey): array
     {
+        $headers = ['Idempotency-Key' => $idempotencyKey];
+
         try {
-            $response = $this->http->post('v1/invoices', $payload->toArray());
+            $response = $this->http->post('v1/invoices', $body, $headers);
         } catch (Throwable $e) {
-            $context = ['payload' => $payload->toArray(), '_hub_build' => self::HUB_BUILD];
+            $context = ['payload' => $body, 'idempotency_key' => $idempotencyKey, '_hub_build' => self::HUB_BUILD];
 
             if ($this->isConnectionFailure($e)) {
                 // Timeout / conexión cortada: Siigo pudo haber creado la factura.
@@ -445,7 +483,7 @@ class SiigoInvoiceService
                 'Siigo respondió HTTP '.$response->status().' creando la factura; el resultado es incierto. ['.self::HUB_BUILD.']',
                 'siigo',
                 $response->status(),
-                ['payload' => $payload->toArray(), 'raw' => mb_substr((string) $response->body(), 0, 500), '_hub_build' => self::HUB_BUILD],
+                ['payload' => $body, 'idempotency_key' => $idempotencyKey, 'raw' => mb_substr((string) $response->body(), 0, 500), '_hub_build' => self::HUB_BUILD],
             );
         }
 

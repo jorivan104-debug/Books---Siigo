@@ -91,8 +91,8 @@ class ZohoToSiigoInvoiceSyncService
 
             return $payload;
         } catch (SiigoInvoiceOutcomeUnknownException $e) {
-            $message = 'Siigo no respondió al crear la factura; pudo haberla creado. Verifica en Siigo antes de reintentar. '
-                .'Si NO se creó, desbloquea con: php artisan sync:reset '.$organizationId.' '.$invoiceId;
+            $message = 'Siigo no respondió al crear la factura. Vuelve a pulsar el botón en unos minutos: '
+                .'el hub reenviará la misma solicitud y Siigo no la duplicará.';
             $payload = [
                 'success' => false,
                 'message' => $message,
@@ -170,10 +170,35 @@ class ZohoToSiigoInvoiceSyncService
             return $this->completePreviousSync($log, $previous, $organizationId, $invoiceId, $linkApiName);
         }
 
+        // Un intento anterior quedó sin respuesta de Siigo: se reenvía el MISMO
+        // payload con la MISMA Idempotency-Key. Si Siigo ya la había creado,
+        // devuelve esa factura; si no, la crea. Nunca se duplica.
+        $siigoResponse = null;
         $unknown = $this->logs->findUnknownAttempt(
             IntegrationType::ZohoSiigo, $organizationId, $invoiceId, $log?->id,
         );
         if ($unknown !== null) {
+            $siigoResponse = $this->replayUnknownAttempt($unknown, $organizationId, $invoiceId);
+        }
+
+        if ($siigoResponse === null) {
+            $siigoResponse = $this->createInvoice($log, $invoice, $organizationId, $invoiceId);
+        }
+
+        return $this->finishSync($log, $siigoResponse, $organizationId, $invoiceId, $linkApiName);
+    }
+
+    /**
+     * @return array<string, mixed>|null  Respuesta de Siigo, o null si hay que crear de cero.
+     */
+    private function replayUnknownAttempt(IntegrationLog $unknown, string $organizationId, string $invoiceId): ?array
+    {
+        $body = $unknown->error_details['body'] ?? [];
+        $key = is_array($body) ? ($body['idempotency_key'] ?? null) : null;
+        $payload = is_array($body) ? ($body['payload'] ?? null) : null;
+
+        if (! is_string($key) || $key === '' || ! is_array($payload)) {
+            // Intento registrado antes de usar Idempotency-Key: no se puede reenviar con seguridad.
             throw new SyncBlockedException(
                 'Un intento anterior (log #'.$unknown->id.') no recibió respuesta de Siigo y la factura pudo haberse creado. '
                 .'Verifica en Siigo. Si NO existe, desbloquea con: php artisan sync:reset '.$organizationId.' '.$invoiceId,
@@ -181,6 +206,28 @@ class ZohoToSiigoInvoiceSyncService
             );
         }
 
+        try {
+            $response = $this->siigoInvoices->replay($payload, $key);
+        } catch (SiigoInvoiceOutcomeUnknownException $e) {
+            throw $e; // Sigue sin respuesta: este intento queda unknown con la misma clave.
+        } catch (ExternalApiException $e) {
+            // Siigo rechazó el reenvío: la factura no se había creado. Se cierra el
+            // intento viejo y se continúa con una factura armada de nuevo.
+            $this->logs->resolveUnknown($unknown, 'Reenvío rechazado por Siigo; se creó de nuevo. '.$e->getMessage());
+
+            return null;
+        }
+
+        $this->logs->resolveUnknown($unknown, 'Resuelto reenviando con la misma Idempotency-Key.');
+
+        return $response;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function createInvoice(?IntegrationLog $log, array $invoice, string $organizationId, string $invoiceId): array
+    {
         $contactId = (string) ($invoice['customer_id'] ?? '');
         if ($contactId === '') {
             throw new InvalidArgumentException('La factura no tiene customer_id en Zoho.');
@@ -248,7 +295,22 @@ class ZohoToSiigoInvoiceSyncService
             sendMail: (bool) config('siigo.invoice.send_mail', false),
         );
 
-        $siigoResponse = $this->siigoInvoices->create($dto);
+        return $this->siigoInvoices->create(
+            $dto,
+            SiigoInvoiceService::idempotencyKey('ZS', $organizationId.'|'.$invoiceId.'|'.($log?->id ?? uniqid('', true))),
+        );
+    }
+
+    /**
+     * @param  array<string, mixed>  $siigoResponse
+     */
+    private function finishSync(
+        ?IntegrationLog $log,
+        array $siigoResponse,
+        string $organizationId,
+        string $invoiceId,
+        string $linkApiName,
+    ): array {
         $siigoInvoiceId = (string) ($siigoResponse['id'] ?? '');
         $siigoInvoiceLink = $this->extractSiigoLink($siigoResponse);
 

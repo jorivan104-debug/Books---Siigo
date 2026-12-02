@@ -169,7 +169,7 @@ docker-compose.yml
 5. Se leen los custom fields del contacto: `cf_tipo_de_identificaci_n` y `cf_n_mero_de_identificaci_n`.
 6. Si la factura ya tiene `cf_linkdefacturasiigo`, se marca como `skipped` y se devuelve el link existente.
    - Si un intento anterior ya creó la factura en Siigo pero no guardó el link en Zoho, **no se crea otra**: solo se guarda el link (`recovered_previous`).
-   - Si un intento anterior quedó sin respuesta de Siigo (estado `unknown`), se bloquea hasta verificar en Siigo (ver abajo).
+   - Si un intento anterior quedó sin respuesta de Siigo (estado `unknown`), se reenvía **el mismo payload con la misma `Idempotency-Key`**: si Siigo ya la había creado devuelve esa factura; si no, la crea.
 7. Se autentica en Siigo. Si el cliente no existe por número de identificación, se incluye el objeto `customer` completo en el POST de la factura para crearlo inline.
 8. Se mapean los `line_items` a `items` de Siigo aplicando `siigo_product_map` y el IVA 19% cuando `tax_percentage > 0`.
 9. Se crea la factura en Siigo (`POST /v1/invoices`). Si Siigo responde `invalid_total_payments` y su total difiere en más de `SIIGO_PAYMENT_TOLERANCE` pesos (5 por defecto), se rechaza en vez de aceptar su total. Apenas se crea, se guarda el ID de Siigo en el log.
@@ -193,20 +193,14 @@ Tabla `integration_logs`:
 | message | Mensaje humano |
 | error_details | JSON con contexto del error |
 
-### Facturas bloqueadas (`unknown`)
+### Idempotency-Key y desbloqueo manual
 
-Si Siigo no responde al crear la factura (timeout, conexión cortada, HTTP 502/504), no se sabe si la creó. El hub bloquea esa factura para que un nuevo clic no la duplique. Para desbloquear:
+Cada intento envía a Siigo el header `Idempotency-Key` (único por intento). Si Siigo no responde (timeout, conexión cortada, HTTP 502/504), el intento queda `unknown` y guarda la clave y el payload. El siguiente clic los reenvía tal cual, así que Siigo devuelve la factura si ya la había creado, en vez de duplicarla. Si Siigo rechaza el reenvío (por ejemplo, la fecha quedó vieja), el intento viejo se cierra y se arma una factura nueva en el mismo clic.
 
-1. Busca la factura en Siigo.
-2. Si **no** existe (o la anulaste), ejecuta en el contenedor:
+`php artisan sync:reset ORGANIZATION_ID INVOICE_ID` sigue disponible para:
 
-   ```bash
-   php artisan sync:reset ORGANIZATION_ID INVOICE_ID
-   ```
-
-3. Vuelve a pulsar el botón en Zoho.
-
-Si **sí** existe, copia su link al campo `cf_linkdefacturasiigo` de la factura en Zoho.
+- Volver a facturar después de **anular** en Siigo una factura ya sincronizada (si no, el hub vuelve a escribir el link anterior).
+- Intentos `unknown` registrados antes de este cambio (sin clave guardada), que siguen bloqueados hasta verificar en Siigo.
 
 ## Llamar desde Zoho Books
 
